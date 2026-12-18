@@ -140,3 +140,43 @@ def test_ngram_mixed_batch_chunked_prefill(device: str) -> None:
     plain_cfg.validate()
     plain = LLMEngine(plain_cfg, device=device, dtype=torch.float32, model=model2, model_cfg=cfg)
     assert got == plain.generate(prompts, sp)
+
+
+@pytest.mark.parametrize("device", _devices())
+def test_ngram_so_sentinel_is_not_a_grammar_token(device: str) -> None:
+    """无命中的 -1 哨兵仅用于前向占位，不能送进 xgrammar accept_token。"""
+    from cascade.structured_output.matcher import SOMatcher, StubGrammarBackend
+    from cascade.worker.model_runner import DraftInfo
+
+    class _StrictGrammar(StubGrammarBackend):
+        def accept_token(self, token_id: int) -> bool:
+            assert token_id >= 0, "n-gram 哨兵不得进入语法后端"
+            return super().accept_token(token_id)
+
+    eng, _draft = _make_engine(device, with_ngram=True)
+    seq = eng.scheduler.add_request("so-ngram", [11, 22, 33], SamplingParams(max_tokens=4))
+    eng.scheduler.running.append(seq)
+    scheduled = eng.scheduler.schedule().scheduled[0]
+    eng.runner.attach_so_matcher(seq.request_id, SOMatcher(_StrictGrammar("7"), 512))
+    eng.runner._mtp_drafts[seq.request_id] = DraftInfo(
+        tokens=[-1, -1, -1], logprobs=None, p_top1=[0.0] * 3, token_probs=[0.0] * 3
+    )
+    logits = torch.zeros(4, 512, dtype=torch.float32, device=device)
+    logits[:, 7] = 1.0
+    assert eng.runner._verify_mtp_seq(logits, scheduled, 0, 0) == [7]
+    assert seq.request_id not in eng.runner.so_failed_requests
+
+
+def test_ngram_rejects_varlen_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """n-gram 无命中不回灌接受率，varlen 会永久退化成无草案验证。"""
+    from cascade.common.env import envs
+
+    monkeypatch.setattr(envs, "NGRAM_DRAFT", 1)
+    monkeypatch.setattr(envs, "ENABLE_MTP_VARLEN", 1)
+    cfg = _tiny_cfg()
+    engine_cfg = EngineConfig(
+        model=cfg, cache=CacheConfig(block_size=8),
+        scheduler=SchedulerConfig(max_num_batched_tokens=512),
+    )
+    with pytest.raises(ValueError, match="n-gram.*固定 K"):
+        LLMEngine(engine_cfg, device="cpu", dtype=torch.float32)

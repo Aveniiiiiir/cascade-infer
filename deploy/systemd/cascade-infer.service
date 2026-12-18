@@ -9,7 +9,8 @@ User=root
 WorkingDirectory=/opt/cascade-infer
 EnvironmentFile=/etc/cascade-infer/env
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/root/miniconda3/bin/python -m cascade.entrypoints.http.server --model ${CASCADE_MODEL} --host 127.0.0.1 --port 8000 --max-model-len 4096 --max-num-seqs ${MAX_SEQS} --api-key ${CASCADE_API_KEY}
+Environment=CASCADE_ROOT=/opt/cascade-infer
+ExecStart=/bin/bash /etc/cascade-infer/run_server.sh
 Restart=on-failure
 RestartSec=10
 TimeoutStartSec=1200

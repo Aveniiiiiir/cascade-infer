@@ -93,7 +93,7 @@ a{color:inherit;text-decoration:none}
 
 @media (max-width:760px){
   .chat-layout{grid-template-columns:1fr}
-  .chat-side{display:none}
+  .chat-side{display:block;visibility:hidden}
   .chat-nav{gap:10px;padding:10px 14px}
   .chat-nav-actions{gap:10px}
   .messages{padding:18px 14px 12px}
@@ -112,9 +112,9 @@ a{color:inherit;text-decoration:none}
   background:rgba(9,13,22,.94);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
   box-shadow:0 24px 60px -30px rgba(0,0,0,.9);
   transform:translateX(-120%);opacity:0;pointer-events:none;
-  transition:transform .42s cubic-bezier(.22,.61,.36,1),opacity .3s ease;
+  transition:transform .42s cubic-bezier(.22,.61,.36,1),opacity .3s ease,visibility 0s linear .42s;
 }
-.chat-page.side-open .chat-side{transform:none;opacity:1;pointer-events:auto}
+.chat-page.side-open .chat-side{transform:none;opacity:1;pointer-events:auto;visibility:visible;transition:transform .42s cubic-bezier(.22,.61,.36,1),opacity .3s ease,visibility 0s}
 #sideToggle{display:inline-flex}
 @media (max-width:760px){
   .chat-page.side-open .chat-main{padding-left:0}

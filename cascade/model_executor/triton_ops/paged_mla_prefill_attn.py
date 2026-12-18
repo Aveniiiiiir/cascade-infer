@@ -237,7 +237,7 @@ def paged_mla_prefill_attn(
     # BLOCK_N 下限 16（tl.dot 的 N 维约束）；块 id 逐 token 查表后不再要求
     # BLOCK_N 整除 KV block size
     block_n = max(16, block_n)
-    rope_pad = max(16, triton.next_power_of_2(D - kv_lora))
+    rope_pad = max(16, triton.next_power_of_2(D - kv_lora)) if triton is not None else 16
     assert kv.is_contiguous() and block_tables.is_contiguous()
     # kernel 路径要求 tensor-core dtype；fp32（紧容差测试场景）走 ref
     if not (use_triton(q.device) and q.dtype in (torch.bfloat16, torch.float16)):

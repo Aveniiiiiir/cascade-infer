@@ -22,10 +22,15 @@ class _StubTokenizer:
     def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
         return [ord(c) % 400 + 1 for c in text]
 
-    def decode(self, ids: list[int]) -> str:
+    def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
         return "".join(chr(i) for i in ids)
 
-    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+    ) -> str:
         # 仅拼接 content（不加 role 前缀）——否则 prompt_tokens 与断言不符；
         # 真实 tokenizer 的模板由 transformers 提供
         return "".join(m["content"] for m in messages)
@@ -62,12 +67,42 @@ def _make_client():
     return TestClient(app), app
 
 
+def test_chat_prompt_does_not_add_special_tokens() -> None:
+    """聊天模板已含 BOS；encode 不得再注入一个（双 BOS 回归）。"""
+    from cascade.entrypoints.http.protocol import ChatMessage
+    from cascade.entrypoints.http.server import _chat_prompt_ids
+
+    class _Tok:
+        def __init__(self) -> None:
+            self.add_special_tokens: bool | None = None
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+        ) -> str:
+            return "".join(m["content"] for m in messages)
+
+        def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
+            self.add_special_tokens = add_special_tokens
+            return [1, 2]
+
+    class _LLM:
+        def __init__(self) -> None:
+            self.tokenizer = _Tok()
+
+    llm = _LLM()
+    assert _chat_prompt_ids(llm, [ChatMessage(role="user", content="hi")]) == [1, 2]
+    assert llm.tokenizer.add_special_tokens is False
+
+
 def test_models_endpoint() -> None:
     client, app = _make_client()
     r = client.get("/v1/models")
     assert r.status_code == 200
     assert r.json()["data"][0]["id"] == "tiny-test"
-    app.state  # keep refs
+    _ = app.state  # keep refs
 
 
 def test_chat_completions_non_stream() -> None:
@@ -148,7 +183,7 @@ def test_metrics_endpoint() -> None:
     ):
         assert key in text, f"missing metric {key}"
     assert 'finish="length"' in text  # 上方请求以 length 收尾
-    app.state  # keep refs
+    _ = app.state  # keep refs
 
 
 def test_body_too_large_rejected() -> None:
@@ -158,7 +193,7 @@ def test_body_too_large_rejected() -> None:
     r = client.post("/v1/chat/completions", content=big,
                     headers={"Content-Type": "application/json"})
     assert r.status_code == 413
-    app.state  # keep refs
+    _ = app.state  # keep refs
 
 
 def test_completions_endpoint() -> None:

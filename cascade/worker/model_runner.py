@@ -555,6 +555,11 @@ class ModelRunner:
                 if K_actual > 0 and d_list is not None:
                     accepted_probe = 0
                     for j in range(K_actual):
+                        if d_list[j] < 0:
+                            # n-gram 未命中：哨兵只是前向占位，不是词表 token。
+                            # 不得交给 xgrammar（负索引/非法 token 会判死请求）；
+                            # 验证必然在首个哨兵处停止，后续试探状态无意义。
+                            break
                         if not matcher.accept_token(d_list[j]):
                             for jj in range(j + 1, s.num_new_tokens):
                                 masks[jj] = list(masks[j])
@@ -626,6 +631,19 @@ class ModelRunner:
         self._mtp_accept_feed.clear()
         return items
 
+    def has_usable_draft(self, request_id: str) -> bool:
+        """该序列下一步是否有真实草案 token（供调度器决定 decode 行长度）。
+
+        无草案（尚未发射/被抢占）或稀疏 n-gram 全哨兵 ⇒ False，调度 1 token；
+        全量 MTP 分布（logprobs 非 None）草案恒为真实 token ⇒ True。
+        """
+        draft = self._mtp_drafts.get(request_id)
+        if draft is None:
+            return False
+        if draft.logprobs is not None:
+            return True
+        return any(t >= 0 for t in draft.tokens)
+
     def _launch_drafts(self, sched_out: SchedulerOutput, mtp_tokens: dict[str, list[int]]) -> None:
         """为下一步发射草案：输入 = 本步提交的末 token（同步验证模式下
         已在 CPU）。prefill 收尾的 seq 首个 decode 步无草案（fresh 行）。
@@ -638,22 +656,32 @@ class ModelRunner:
         new_drafts: dict[str, DraftInfo] = {}
         K = self.engine_cfg.scheduler.nextn_draft_tokens
         dev = self.device
-        targets: list[tuple[str, object, list[int]]] = []
+        targets: list[tuple[str, object, list[int], int]] = []
         for s in sched_out.scheduled:
             if s.is_prefill:
                 continue
             committed = mtp_tokens.get(s.seq.request_id)
             if not committed:
                 continue  # 验证未产出（不应发生）或本轮无该 seq 结果
-            targets.append((s.seq.request_id, s.seq, committed))
+            targets.append((s.seq.request_id, s.seq, committed, s.num_new_tokens))
         if not targets:
             self._mtp_drafts = {}  # 旧条目整体淘汰（含已结束/被抢占 seq）
             return
-        last_tokens = [c[-1] for _, _, c in targets]
-        start_positions = [seq.num_tokens - 1 + len(c) for _, seq, c in targets]
+        last_tokens = [c[-1] for _, _, c, _ in targets]
+        start_positions = [seq.num_tokens - 1 + len(c) for _, seq, c, _ in targets]
+        # 时序契约：本函数在 update_from_output 之前调用（launch_sample 内），
+        # seq.output_token_ids 尚未包含 committed；一旦把草案发射移到 commit
+        # 之后，committed 会被重复计入，n-gram 后缀匹配整体偏移一位。
+        # 步前不变式：computed == num_tokens - 1（末 token 尚未算 KV）；
+        # schedule 已乐观推进 num_new，故当前应为 num_tokens - 1 + num_new。
+        for rid, seq, _committed, num_new in targets:
+            assert seq.num_tokens_computed == seq.num_tokens - 1 + num_new, (
+                f"{rid}: 草案发射时序异常（computed={seq.num_tokens_computed} "
+                f"!= num_tokens={seq.num_tokens} - 1 + num_new={num_new}）"
+            )
         contexts = [
             list(seq.prompt_token_ids) + list(seq.output_token_ids) + list(c)
-            for _, seq, c in targets
+            for _, seq, c, _ in targets
         ]
         tokens, logprobs, p_top1 = self.draft_model.draft_tokens(
             last_hidden=None,
@@ -661,9 +689,9 @@ class ModelRunner:
             start_positions=torch.tensor(start_positions, dtype=torch.int64, device=dev),
             k=K,
             context_tokens=contexts,
-            request_ids=[rid for rid, _, _ in targets],
+            request_ids=[rid for rid, _, _, _ in targets],
         )
-        for i, (rid, _seq, _committed) in enumerate(targets):
+        for i, (rid, _seq, _committed, _num_new) in enumerate(targets):
             if logprobs is None:
                 # 稀疏草案：tokens/probs 为 Python 列表（-1 哨兵 = 未命中）
                 probs = [float(x) for x in p_top1[i]]

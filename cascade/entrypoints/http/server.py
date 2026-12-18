@@ -24,9 +24,11 @@ import argparse
 import hmac
 import json
 import queue
+import re
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncGenerator
 
 from fastapi import FastAPI, Request, Response
@@ -55,6 +57,7 @@ _POLL_INTERVAL = 0.01  # 流式轮询（v1 桥接）
 _REQUEST_TIMEOUT_S = 600.0  # 单请求 wall-clock 上限（防引擎挂死拖死连接）
 _MAX_BODY_BYTES = 10 * 2**20  # 请求体上限 10MB（评审 #3：uvicorn 默认不限）
 _MAX_QUEUE_DEPTH = 4096  # 排队深度上限（评审 #3：超额 429，防内存膨胀）
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 #: 判死类 finish reason（评审 #6：必须以 5xx / error 载荷下发）
 _ERROR_FINISH = frozenset({"error", "abort", "preempt", "so_failed", "ignored"})
 _STREAM_HOLDBACK = 2  # 流式增量解码的 BPE 边界 holdback（评审 #4）
@@ -87,6 +90,13 @@ class AsyncEngine:
         self._abort_queue: queue.Queue[str] = queue.Queue()
         self._lock = threading.Lock()
         self._active: set[str] = set()  # 消费方仍在消费的 rid
+        #: abort 先于 submit 到达时暂存 rid，submit 看到后直接拒绝，避免
+        #: 清空/立即重发产生幽灵请求。上限防恶意 rid 无界增长。
+        self._cancel_requested: set[str] = set()
+        self._cancel_order: deque[str] = deque()
+        #: 已完成并被消费的 rid 墓碑，拒绝同 id 重放读取旧 finish。
+        self._retired: set[str] = set()
+        self._retired_order: deque[str] = deque()
         self._buffers: dict[str, list] = {}  # rid → [RequestOutput]
         self._finished: dict[str, str] = {}  # rid → finish_reason
         #: 2026-11-23：生产可观测性（/metrics）——finish 分布 + 步数/错误/abort
@@ -184,30 +194,65 @@ class AsyncEngine:
 
     # ------------------------------------------------------------------ public
 
-    def submit(self, prompt_ids: list[int], params: SamplingParams) -> str | None:
-        """→ rid；排队超限返回 None（调用方回 429，评审 #3：防内存膨胀）。"""
+    def submit_detailed(
+        self, prompt_ids: list[int], params: SamplingParams, request_id: str | None = None
+    ) -> tuple[str | None, str | None]:
+        """→ (rid, error)；error ∈ queue_full/cancelled/retired/duplicate/invalid_id。"""
         if self._queue.qsize() >= _MAX_QUEUE_DEPTH:
             _log.warning("request queue full (%d), rejecting", self._queue.qsize())
-            return None
-        rid = f"chat-{uuid.uuid4().hex[:12]}"
+            return None, "queue_full"
+        if request_id is not None and not _REQUEST_ID_RE.fullmatch(request_id):
+            return None, "invalid_id"
+        rid = request_id or f"chat-{uuid.uuid4().hex[:12]}"
         with self._lock:
+            if rid in self._retired:
+                return None, "retired"
+            if rid in self._cancel_requested:
+                self._cancel_requested.discard(rid)
+                self._retire_locked(rid)
+                return None, "cancelled"
+            if rid in self._active:
+                return None, "duplicate"
             self._active.add(rid)
             self._buffers[rid] = []
         self._queue.put((rid, prompt_ids, params))
+        return rid, None
+
+    def submit(
+        self, prompt_ids: list[int], params: SamplingParams, request_id: str | None = None
+    ) -> str | None:
+        rid, _err = self.submit_detailed(prompt_ids, params, request_id=request_id)
         return rid
+
+    def _retire_locked(self, rid: str) -> None:
+        if rid in self._retired:
+            return
+        self._retired.add(rid)
+        self._retired_order.append(rid)
+        while len(self._retired_order) > 4096:
+            old = self._retired_order.popleft()
+            self._retired.discard(old)
 
     def abort(self, rid: str) -> bool:
         """投递到引擎线程串行执行（审计 #2——跨线程直调会与 step 竞态）。
 
         返回值 = 是否为已知活跃请求（异步执行，不等待结果）。
         """
+        if not _REQUEST_ID_RE.fullmatch(rid):
+            return False
         with self._lock:
             known = rid in self._active
             if known:
                 self._metrics["aborts"] += 1
+            elif rid not in self._cancel_requested:
+                self._cancel_requested.add(rid)
+                self._cancel_order.append(rid)
+                while len(self._cancel_order) > 1024:
+                    old = self._cancel_order.popleft()
+                    self._cancel_requested.discard(old)
         if known:
             self._abort_queue.put(rid)
-        return known
+        return known or rid in self._cancel_requested
 
     def iter_outputs(self, rid: str, timeout_s: float = _REQUEST_TIMEOUT_S) -> AsyncGenerator:
         """轮询式流式产出（v1 线程→asyncio 桥接）。
@@ -243,6 +288,9 @@ class AsyncEngine:
                     self._buffers.pop(rid, None)
                     finished = self._finished.pop(rid, None) is not None
                     self._active.discard(rid)
+                    if finished:
+                        # 墓碑：同 rid 重放不能在 _finished 已清后读到旧状态。
+                        self._retire_locked(rid)
                 if not finished:
                     # 消费方退出且请求未完成（断连/消费异常）→ 止损
                     self._abort_queue.put(rid)
@@ -332,7 +380,9 @@ def _chat_prompt_ids(llm: LLM, messages: list[ChatMessage]) -> list[int]:
         )
     except Exception:
         text = "".join(f"{m.role}: {m.content}\n" for m in messages)
-    return tok.encode(text)
+    # 聊天模板已含 BOS/角色标记；tokenizer.encode 默认会再插一个 BOS，
+    # 造成双 BOS 且角色 stop 序列错位。显式关闭特殊 token 注入。
+    return tok.encode(text, add_special_tokens=False)
 
 
 def _stop_token_seqs(llm: LLM, stop: list[str] | None) -> list[tuple[int, ...]] | None:
@@ -437,15 +487,29 @@ def create_app(llm: LLM, api_key: str | None = None) -> FastAPI:
             )
         except ValueError as e:
             return _bad_request(str(e))
-        rid = engine.submit(ids, sp)
-        if rid is None:  # 评审 #3：排队超限 → 429
-            return JSONResponse(
-                {"error": {"message": "server busy (request queue full)", "type": "rate_limit"}},
-                status_code=429,
-            )
+        rid, submit_err = engine.submit_detailed(ids, sp, request_id=req.request_id)
+        if rid is None:
+            if submit_err == "queue_full":
+                return JSONResponse(
+                    {"error": {"message": "server busy (request queue full)", "type": "rate_limit"}},
+                    status_code=429,
+                )
+            if submit_err in ("cancelled", "retired", "duplicate"):
+                return JSONResponse(
+                    {"error": {"message": f"request id not usable ({submit_err})",
+                               "type": "request_id_conflict"}},
+                    status_code=409,
+                )
+            return _bad_request(f"invalid request_id: {submit_err}")
         created = int(time.time())
         if req.stream:
-            return EventSourceResponse(_stream_chat(engine, llm, rid, req.model or model_name, created))
+            return EventSourceResponse(
+                _stream_chat(
+                    engine, llm, rid, req.model or model_name, created,
+                    stop_seqs, req.stop or [],
+                ),
+                headers={"X-Request-Id": rid},
+            )
         # 非流式：收齐
         tokens: list[int] = []
         finish = "stop"
@@ -462,7 +526,7 @@ def create_app(llm: LLM, api_key: str | None = None) -> FastAPI:
                            "type": "engine_error"}},
                 status_code=500,
             )
-        text = llm.tokenizer.decode(tokens)
+        text = llm.tokenizer.decode(tokens, skip_special_tokens=True)
         return ChatCompletionResponse(
             id=rid,
             created=created,
@@ -476,7 +540,9 @@ def create_app(llm: LLM, api_key: str | None = None) -> FastAPI:
         )
 
     async def _stream_chat(
-        engine: AsyncEngine, llm: LLM, rid: str, model: str, created: int
+        engine: AsyncEngine, llm: LLM, rid: str, model: str, created: int,
+        stop_seqs: list[tuple[int, ...]] | None = None,
+        stop_strings: list[str] | None = None,
     ) -> AsyncGenerator[dict, None]:
         """SSE 流式。评审 #4：增量解码（旧实现每 chunk 对累计全量 token 做
         O(n²) 重解码，且在 async 生成器内同步阻塞事件循环——4096 token 的
@@ -485,20 +551,36 @@ def create_app(llm: LLM, api_key: str | None = None) -> FastAPI:
         """
         first = True
         pending: list[int] = []  # 尚未解码发出的 token（含 holdback）
+        # stop 序列可能跨 BPE 边界：holdback 至少要覆盖最长 stop 序列的
+        # 全部 token，否则 "U" 已发出、下一段才拼出 "ser:"，客户端会看到
+        # 本应被截断的 stop 文本。
+        holdback = max([_STREAM_HOLDBACK, *(len(s) for s in (stop_seqs or []))])
+        max_stop_chars = max((len(s) for s in (stop_strings or [])), default=0)
+        text_hold = ""
         finish = "stop"
         async for ro in engine.iter_outputs(rid):
             pending.extend(ro.new_token_ids)
             final = ro.finish_reason is not None
             if final:
                 finish = ro.finish_reason
-                delta_text = llm.tokenizer.decode(pending) if pending else ""
+                delta_text = llm.tokenizer.decode(pending, skip_special_tokens=True) if pending else ""
                 pending.clear()
-            elif len(pending) > _STREAM_HOLDBACK:
-                cut = len(pending) - _STREAM_HOLDBACK
-                delta_text = llm.tokenizer.decode(pending[:cut])
+            elif len(pending) > holdback:
+                cut = len(pending) - holdback
+                delta_text = llm.tokenizer.decode(pending[:cut], skip_special_tokens=True)
                 pending = pending[cut:]
             else:
                 continue
+            if max_stop_chars:
+                if final:
+                    delta_text = text_hold + delta_text
+                    text_hold = ""
+                else:
+                    text_hold += delta_text
+                    if len(text_hold) <= max_stop_chars:
+                        continue
+                    delta_text = text_hold[:-max_stop_chars]
+                    text_hold = text_hold[-max_stop_chars:]
             delta_obj = (
                 ChatCompletionChunkDelta(role="assistant") if first else ChatCompletionChunkDelta()
             )
@@ -524,6 +606,16 @@ def create_app(llm: LLM, api_key: str | None = None) -> FastAPI:
         )
         yield {"data": chunk.model_dump_json()}
         yield {"data": "[DONE]"}
+
+    @app.post("/v1/requests/{rid}/abort")
+    async def abort_request(rid: str) -> dict:
+        """主动取消在途请求（前端检测到角色泄漏/用户停止时调用）。
+
+        SSE 断连本身依赖 iter_outputs 的 finally 止损，但该路径要等事件循环
+        调度到生成器退出；显式 abort 立即入队，引擎在下一步前释放调度槽。
+        已结束/未知 rid 返回 aborted=false（幂等）。
+        """
+        return {"id": rid, "aborted": engine.abort(rid)}
 
     @app.post("/v1/completions")
     async def completions(req: CompletionRequest) -> object:
@@ -570,7 +662,7 @@ def create_app(llm: LLM, api_key: str | None = None) -> FastAPI:
             "created": int(time.time()),
             "model": req.model or model_name,
             "choices": [
-                {"index": 0, "text": llm.tokenizer.decode(tokens), "finish_reason": finish}
+                {"index": 0, "text": llm.tokenizer.decode(tokens, skip_special_tokens=True), "finish_reason": finish}
             ],
             "usage": {
                 "prompt_tokens": len(ids),
@@ -600,14 +692,43 @@ def main() -> None:
         default=None,
         help="可选 Bearer token；对外暴露时务必设置（默认 0.0.0.0 假设内网部署）",
     )
+    parser.add_argument(
+        "--backend",
+        choices=["auto", "native", "vllm-ascend"],
+        default=None,
+        help="推理后端；auto 仅在本机选择 native CUDA/CPU，绝不自动选 NPU",
+    )
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="cpu / cuda[:N] / npu[:N]；NPU 需同时 --allow-experimental-npu",
+    )
+    parser.add_argument(
+        "--allow-experimental-npu",
+        action="store_true",
+        help="显式启用实验性 native NPU 路径（阶段 C 前不可用）",
+    )
     args = parser.parse_args()
     import uvicorn
 
+    from cascade.backends import BackendConfig, BackendConfigError
+
+    try:
+        backend_cfg = BackendConfig.from_env_overrides(
+            kind=args.backend,
+            device=args.device,
+            allow_experimental_npu=(True if args.allow_experimental_npu else None),
+        )
+    except BackendConfigError as exc:
+        raise SystemExit(f"invalid backend config: {exc}") from exc
     llm = LLM(
         args.model,
         max_model_len=args.max_model_len,
         max_num_seqs=args.max_num_seqs,
         kv_cache_dtype=args.kv_cache_dtype,
+        backend=backend_cfg.kind,
+        device=backend_cfg.device,
+        allow_experimental_npu=backend_cfg.allow_experimental_npu,
     )
     app = create_app(llm, api_key=args.api_key)
     uvicorn.run(app, host=args.host, port=args.port)

@@ -11,3 +11,6 @@ golden/*.actual.txt
 
 # 本地前端验收产物（截图/CDP 脚本）
 web/_debug/
+
+# 每日审计报告（本地生成，不入库）
+reports/audit/

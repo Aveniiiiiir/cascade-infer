@@ -59,3 +59,28 @@ def test_large_context_bytes_roundtrip() -> None:
     m = NGramDraftModel(min_gram=2, max_gram=2, max_draft=2)
     toks, _ = m.lookup([120000, 120001, 120002, 120000, 120001], 2)
     assert toks[0] == 120002
+
+
+def test_byte_match_must_align_to_token_boundary() -> None:
+    """rfind 命中 token 中间字节时不得当作合法 n-gram 匹配。"""
+    m = NGramDraftModel(min_gram=2, max_gram=2, max_draft=2)
+    # 后缀 [0x102, 0x3] 的字节 = 02 01 00 00 03 00 00 00；它在
+    # [x=0x01020000, y=0x00030000, z=0] 中从 byte 2 开始（跨 token，非对齐），
+    # 自身那次出现被排除，因此正确结果应为全部哨兵。
+    x = (0x02 << 16) | (0x01 << 24)
+    y = 0x00030000
+    ctx = [x, y, 0, 9, 0x00000102, 0x00000003]
+    toks, probs = m.lookup(ctx, 2)
+    assert toks == [-1, -1] and probs == [0.0, 0.0]
+
+
+def test_earlier_aligned_match_still_found_after_misaligned_hit() -> None:
+    """丢弃非对齐命中后，应继续找更早的合法匹配，而不是直接放弃该 gram。"""
+    m = NGramDraftModel(min_gram=2, max_gram=2, max_draft=2)
+    x = (0x02 << 16) | (0x01 << 24)
+    y = 0x00030000
+    # 位置 0 的合法匹配 [0x102, 0x3] → 后续 token = 77；
+    # 位置 3 起 [x, y, 0] 提供非对齐的假命中。
+    ctx = [0x00000102, 0x00000003, 77, x, y, 0, 9, 0x00000102, 0x00000003]
+    toks, probs = m.lookup(ctx, 2)
+    assert toks[0] == 77 and probs[0] == 1.0

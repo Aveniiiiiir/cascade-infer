@@ -19,18 +19,32 @@ class LLM:
     def __init__(
         self,
         model_dir: str,
-        device: str = "cuda",
+        device: str | None = None,
         max_model_len: int | None = None,
         max_num_seqs: int = 256,
         max_num_batched_tokens: int = 8192,
         enable_prefix_caching: bool = True,
         num_blocks: int | None = None,
         kv_cache_dtype: str | None = None,
+        backend: str = "auto",
+        allow_experimental_npu: bool = False,
     ) -> None:
         import torch
 
+        from cascade.backends import BackendConfig, ensure_servable, resolve_backend
         from cascade.config import CacheConfig, EngineConfig, ModelConfig, SchedulerConfig
         from cascade.engine.llm_engine import LLMEngine
+
+        selection = resolve_backend(
+            BackendConfig(
+                kind=backend,  # type: ignore[arg-type]
+                device=device,
+                allow_experimental_npu=allow_experimental_npu,
+            )
+        )
+        ensure_servable(selection)
+        # auto 解析后再交给引擎：显式 device 不能被静默改写。
+        device = str(selection.device)
 
         self._model_dir = model_dir
         hf = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
@@ -105,13 +119,32 @@ def main() -> None:
     parser.add_argument("--max-model-len", type=int, default=None)
     parser.add_argument("--max-num-seqs", type=int, default=256)
     parser.add_argument("--no-prefix-cache", action="store_true")
+    parser.add_argument("--backend", choices=["auto", "native", "vllm-ascend"], default=None,
+                        help="推理后端；auto 仅在本机选择 native CUDA/CPU，绝不自动选 NPU")
+    parser.add_argument("--device", default=None,
+                        help="cpu / cuda[:N] / npu[:N]；NPU 需同时 --allow-experimental-npu")
+    parser.add_argument("--allow-experimental-npu", action="store_true",
+                        help="显式启用实验性 native NPU 路径（阶段 C 前不可用）")
     args = parser.parse_args()
 
+    from cascade.backends import BackendConfig, BackendConfigError
+
+    try:
+        backend_cfg = BackendConfig.from_env_overrides(
+            kind=args.backend,
+            device=args.device,
+            allow_experimental_npu=(True if args.allow_experimental_npu else None),
+        )
+    except BackendConfigError as exc:
+        raise SystemExit(f"invalid backend config: {exc}") from exc
     llm = LLM(
         args.model,
         max_model_len=args.max_model_len,
         max_num_seqs=args.max_num_seqs,
         enable_prefix_caching=not args.no_prefix_cache,
+        backend=backend_cfg.kind,
+        device=backend_cfg.device,
+        allow_experimental_npu=backend_cfg.allow_experimental_npu,
     )
     if args.prompt:
         outs = llm.generate(args.prompt, max_tokens=args.max_tokens, temperature=args.temperature)

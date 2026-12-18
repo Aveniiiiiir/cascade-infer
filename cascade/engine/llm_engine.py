@@ -100,6 +100,11 @@ class LLMEngine:
             # 注意：这里变异调用方传入的 engine_cfg（共享对象）——引擎构造后
             # cfg 即引擎所有，调用方不应复用（审查 #23 注记）。
             engine_cfg.scheduler.nextn_draft_tokens = envs.NEXTN_DECODE
+        if draft_model is not None and (envs.ENABLE_MTP_VARLEN or engine_cfg.scheduler.mtp_varlen):
+            from cascade.sampling.ngram_draft import NGramDraftModel
+
+            if isinstance(draft_model, NGramDraftModel):
+                raise ValueError("n-gram 需要固定 K 验证；请关闭 CASCADE_ENABLE_MTP_VARLEN")
         if draft_model is not None and envs.ENABLE_MTP_VARLEN and not engine_cfg.scheduler.mtp_varlen:
             # 2026-11-18 审计 #6(b)：ENABLE_MTP_VARLEN 此前定义后从未被读取
             # （死环境变量）——接线到 SchedulerConfig（validate 会交叉校验
@@ -124,6 +129,7 @@ class LLMEngine:
             else None
         )
         self.scheduler = Scheduler(engine_cfg, self.block_mgr, prefix_cache)
+        self.scheduler._draft_lookup = self.runner.has_usable_draft
         self._request_counter = 0
         #: SO：异步编译 builder + staging（编完才入调度）+ 失败输出缓冲
         self._so_builder = SOMatchersBuilder()

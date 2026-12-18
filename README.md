@@ -40,6 +40,26 @@ python -m cascade.entrypoints.llm --model /path/to/DeepSeek-V2-Lite
 pytest tests/cpu
 ```
 
+## 硬件后端（阶段 A：仅预检）
+
+当前可服务后端仍是 **native CUDA / CPU**。Ascend 950 的 vLLM-Ascend 生产适配属于
+阶段 B，native NPU eager 属于阶段 C；阶段 A 只提供显式选择与能力预检：
+
+```bash
+# 打印 JSON：后端、设备、依赖版本、特性状态（model_support 恒为 unverified）
+python -m cascade.backends --json
+
+# 显式请求 NPU：无 torch_npu / 未开实验开关时 fail fast，绝不静默回退 CPU
+python -m cascade.backends --backend native --device npu:0 --allow-experimental-npu
+```
+
+服务启动同样支持 `--backend` / `--device` / `--allow-experimental-npu`，或
+`CASCADE_BACKEND` / `CASCADE_DEVICE` / `CASCADE_ALLOW_EXPERIMENTAL_NPU`。
+阶段 A 下 NPU 与 vLLM-Ascend 均会明确拒绝服务，避免“配置成功但实际未支持”。
+
+前端对话的角色标记清洗在 `web/chat-text.js`，代码围栏内不截断；
+本地回归：`node --test web/tests/chat_text.test.cjs`。
+
 ## 开发流
 
 本仓库在 Windows 上开发纯 Python 逻辑（调度器、参考实现、CPU 测试），GPU 相关验收在 Linux 集群执行：

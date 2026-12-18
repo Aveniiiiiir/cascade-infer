@@ -1,0 +1,5 @@
+# Shell/systemd/supervisord 配置在 Linux 上执行，必须保持 LF；
+# Windows 工作区检出 CRLF 会让 shebang/参数带上 \r。
+*.sh text eol=lf
+deploy/** text eol=lf
+scripts/** text eol=lf

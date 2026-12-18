@@ -205,7 +205,7 @@ class CacheConfig:
     `kv_dtype`:
     - ``"bf16"``：c‖rope 单张量，2 B/元素（默认）
     - ``"fp8"``：latent c 存 FP8(e4m3) + k_rope 存 bf16 + 每 token fp32 scale
-      （DeepSeek-V3 生产同构；KV 字节/token/层 1152 → 644 ≈ 1.79× 压缩）
+      （DeepSeek-V3 生产同构；KV 字节/token/层 1152 → 656 ≈ 1.76× 压缩）
     """
 
     block_size: int = 64

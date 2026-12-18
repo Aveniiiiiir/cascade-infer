@@ -15,7 +15,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
 
 from cascade.config import ModelConfig
-from cascade.model_executor.model_loader import _assign, _construct_model, load_deepseek_v2
+from cascade.model_executor.model_loader import _assign, _construct_model, _construct_model_meta, load_deepseek_v2
 
 
 def _tiny_cfg_dict() -> dict:
@@ -47,8 +47,23 @@ def _tiny_cfg_dict() -> dict:
 def test_construct_model_uses_target_dtype() -> None:
     cfg = ModelConfig.from_hf_dict(_tiny_cfg_dict())
     m = _construct_model(cfg, torch.bfloat16)
-    dtypes = {p.dtype for p in m.parameters()}
+    dtypes = {
+        p.dtype for n, p in m.named_parameters()
+        if not n.endswith("e_score_correction_bias")
+    }
     assert dtypes == {torch.bfloat16}, dtypes
+    for n, p in m.named_parameters():
+        if n.endswith("e_score_correction_bias"):
+            assert p.dtype == torch.float32
+
+
+def test_construct_model_meta_does_not_allocate() -> None:
+    """meta 设备构造不分配真实内存，且不修改全局默认 dtype。"""
+    cfg = ModelConfig.from_hf_dict(_tiny_cfg_dict())
+    before = torch.get_default_dtype()
+    m = _construct_model_meta(cfg, torch.bfloat16)
+    assert torch.get_default_dtype() == before
+    assert all(p.device.type == "meta" for p in m.parameters())
 
 
 def test_multishard_streaming_roundtrip(tmp_path: Path) -> None:
@@ -56,6 +71,11 @@ def test_multishard_streaming_roundtrip(tmp_path: Path) -> None:
     (tmp_path / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
     cfg = ModelConfig.from_hf_dict(cfg_dict)
     src = _construct_model(cfg, torch.bfloat16)
+    # _construct_model 为了加载提速跳过了随机初始化，未赋值参数可能是
+    # 未定义位型（含 NaN）。roundtrip 测试需要确定性的“黄金”权重，先显式填充。
+    with torch.no_grad():
+        for p in src.parameters():
+            p.normal_(0, 0.02)
     sd = {k: v.detach().contiguous() for k, v in src.state_dict().items()}
     keys = sorted(sd)
     half = len(keys) // 2
@@ -96,6 +116,34 @@ def test_missing_report_flags_individual_experts() -> None:
         "model.layers.1.mlp.w1[3]",
     }, rep.missing
     assert not rep.unexpected
+
+
+def test_load_rejects_missing_weights(tmp_path: Path) -> None:
+    """跳过随机初始化后，缺失参数是未定义值；绝不能只告警并启动服务。"""
+    cfg_dict = _tiny_cfg_dict()
+    (tmp_path / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    model = _construct_model_meta(ModelConfig.from_hf_dict(cfg_dict), torch.bfloat16).to_empty(device="cpu")
+    sd = {k: v.detach().contiguous() for k, v in model.state_dict().items()}
+    sd.pop("lm_head.weight")
+    from safetensors.torch import save_file
+
+    save_file(sd, str(tmp_path / "model.safetensors"))
+    with pytest.raises(ValueError, match="incomplete checkpoint.*lm_head.weight"):
+        load_deepseek_v2(tmp_path, device="cpu", dtype=torch.bfloat16)
+
+
+def test_extra_checkpoint_tensor_is_ignored(tmp_path: Path) -> None:
+    """多出的辅助张量不应把兼容 checkpoint 判成损坏（避免重启循环）。"""
+    cfg_dict = _tiny_cfg_dict()
+    (tmp_path / "config.json").write_text(json.dumps(cfg_dict), encoding="utf-8")
+    model = _construct_model_meta(ModelConfig.from_hf_dict(cfg_dict), torch.bfloat16).to_empty(device="cpu")
+    sd = {k: v.detach().contiguous() for k, v in model.state_dict().items()}
+    sd["model.extra.rotary_emb.inv_freq"] = torch.zeros(4, dtype=torch.float32)
+    from safetensors.torch import save_file
+
+    save_file(sd, str(tmp_path / "model.safetensors"))
+    loaded, _ = load_deepseek_v2(tmp_path, device="cpu", dtype=torch.bfloat16)
+    assert loaded is not None
 
 
 def test_non_tied_checkpoint_missing_lm_head_is_reported() -> None:

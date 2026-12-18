@@ -193,6 +193,14 @@ class MLAAttention(nn.Module):
         uniform_v = segment_lens[0] if segment_lens and all(
             n == segment_lens[0] for n in segment_lens
         ) else 0
+        if uniform_v > 1:
+            # uniform_v 的 seqlens = positions[::v]+v 假定每段是序列尾部 v 个
+            # token。只有 CUDA 图捕获期由调用方保证该前提；eager（含 CUDA
+            # eager 的等长 prefill chunk）一律走显式 segments，避免把 chunk
+            # 起点误当验证段尾部。图回放不执行 Python，无需判断。
+            capturing = q_nope.is_cuda and torch.cuda.is_current_stream_capturing()
+            if not capturing:
+                uniform_v = 0
         out_latent = torch.empty(T, self.num_heads, self.kv_lora, dtype=torch.float32, device=kv.device)
         if all_decode:
             # ---- 纯 decode 批：图捕获安全（无 .item()）----

@@ -108,17 +108,11 @@
         if (!entry.isIntersecting) return;
         entry.target.classList.add("in");
         revealObserver.unobserve(entry.target);
-        if (entry.target.classList.contains("metric-card")) startBars(entry.target);
       });
     },
     { threshold: 0.16, rootMargin: "0px 0px -8% 0px" }
   );
   revealEls.forEach((el) => revealObserver.observe(el));
-
-  function startBars(card) {
-    const bar = card.querySelector(".bar span");
-    if (bar) bar.style.width = bar.style.getPropertyValue("--w") || "60%";
-  }
 
   /* ---------------- count-up ---------------- */
   function animateCount(el) {

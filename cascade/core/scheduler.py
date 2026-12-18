@@ -94,6 +94,7 @@ class Scheduler:
         "_trace",
         "_mtp_rates",
         "_mtp_varlen",
+        "_draft_lookup",
     )
 
     def __init__(
@@ -126,6 +127,9 @@ class Scheduler:
         self._mtp_varlen = (
             MtpVarlen(cfg.scheduler.nextn_draft_tokens) if cfg.scheduler.mtp_varlen else None
         )
+        #: 可选：request_id → 是否有真实草案（引擎注入，读 ModelRunner）。
+        #: 稀疏 n-gram 零命中时本步 decode 行退化为 1 token，避免固定 K 行白算。
+        self._draft_lookup: object | None = None
 
     # ------------------------------------------------------------------ intake
 
@@ -225,6 +229,10 @@ class Scheduler:
             # MTP：decode 行 = 1 fresh + K 验证行（乐观推进；提交时回滚未接受部分）
             if varlen_plan is not None and seq.request_id in varlen_plan:
                 num_new = varlen_plan[seq.request_id]
+            elif self._draft_lookup is not None and not self._draft_lookup(seq.request_id):
+                # 无真实草案（fresh 行 / n-gram 全哨兵）：验证行必然全拒，
+                # 只调度 1 个 token。草稿命中恢复后自动回到 1+K。
+                num_new = 1
             else:
                 num_new = 1 + self.cfg.scheduler.nextn_draft_tokens
             ok = self._acquire_kv(seq, num_new_tokens=num_new, out=out)

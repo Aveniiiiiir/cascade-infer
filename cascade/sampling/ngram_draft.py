@@ -104,7 +104,13 @@ class NGramDraftModel:
             if end_bytes < n * _PACK_SIZE:
                 continue
             sub = array(_PACK, ctx[-n:]).tobytes()
+            # rfind 是字节级搜索：命中可能落在某 token 的中间（例如后缀首字节
+            # 恰好等于历史 token 的第 2 字节）。只接受 token 边界（4 字节对齐）
+            # 的命中，否则 s = pos//4 会指向不存在的“跨 token”位置，产出与
+            # 真实历史后缀无关的错误草案。
             pos = buf.rfind(sub, 0, end_bytes)
+            while pos >= 0 and pos % _PACK_SIZE != 0:
+                pos = buf.rfind(sub, 0, pos)
             if pos < 0:
                 continue
             s = pos // _PACK_SIZE

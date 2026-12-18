@@ -10,11 +10,13 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("safetensors")
 
+from cascade.config import ModelConfig
 from cascade.model_executor.model_loader import (
     _dequant_blockwise,
     _dequant_fp8_state,
     load_deepseek_v2,
 )
+from cascade.model_executor.models.deepseek_v2 import DeepseekV2ForCausalLM
 
 
 def test_dequant_blockwise_math() -> None:
@@ -38,6 +40,19 @@ def test_dequant_fp8_state_passthrough_and_scale() -> None:
     assert out["a.weight"].dtype == torch.bfloat16
     ref = (w.to(torch.float32) * 2.0).to(torch.bfloat16)
     assert torch.equal(out["a.weight"], ref)
+
+
+def test_dequant_fp8_state_requires_scale() -> None:
+    w = torch.randn(8, 8).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="missing .*weight_scale_inv"):
+        _dequant_fp8_state({"a.weight": w})
+
+
+def test_dequant_rejects_wrong_scale_grid() -> None:
+    """尺度形状必须匹配 block 网格，不能靠广播掩盖错误 checkpoint。"""
+    w = torch.randn(256, 128).to(torch.float8_e4m3fn)
+    with pytest.raises(ValueError, match="scale shape"):
+        _dequant_blockwise(w, torch.ones(1, 1))
 
 
 def test_load_fp8_checkpoint(tmp_path: Path) -> None:
@@ -74,13 +89,13 @@ def test_load_fp8_checkpoint(tmp_path: Path) -> None:
     (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     from safetensors.torch import save_file
 
-    save_file(
-        {
-            "model.layers.0.self_attn.q_a_proj.weight": w,
-            "model.layers.0.self_attn.q_a_proj.weight_scale_inv": scale,
-        },
-        str(tmp_path / "model.safetensors"),
-    )
+    # 生产加载会拒绝不完整 checkpoint。用默认 fp32 构造完整骨架（不触发
+    # 加载器的跳初始化路径），其余参数都有确定值。
+    skeleton = DeepseekV2ForCausalLM(ModelConfig.from_hf_dict(cfg), device="cpu")
+    state = {k: v.detach().to(torch.bfloat16).contiguous() for k, v in skeleton.state_dict().items()}
+    state["model.layers.0.self_attn.q_a_proj.weight"] = w
+    state["model.layers.0.self_attn.q_a_proj.weight_scale_inv"] = scale
+    save_file(state, str(tmp_path / "model.safetensors"))
     model, loaded_cfg = load_deepseek_v2(tmp_path, device="cpu", dtype=torch.bfloat16)
     got = model.model.layers[0].self_attn.q_a_proj.weight
     ref = (w.to(torch.float32) * 0.5).to(torch.bfloat16)

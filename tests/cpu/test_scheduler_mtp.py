@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from cascade.core.block_manager import BlockManager
 from cascade.core.prefix_cache import PrefixCache
-from cascade.core.scheduler import Scheduler
+from cascade.core.scheduler import Scheduler, SchedulerOutput
 from cascade.sampling.rng import derive_uniform
 from cascade.sampling_params import SamplingParams
 from tests.cpu.harness import make_config, run_engine
@@ -44,7 +44,7 @@ def _mock_token(seed: int, position: int, mock: MockModel, prompt_len: int, targ
     return tok
 
 
-def _mock_mtp_step(sched: Scheduler, out, mock: MockModel, k: int, accept_mode: str, targets: dict) -> dict:
+def _mock_mtp_step(sched: Scheduler, out: SchedulerOutput, mock: MockModel, k: int, accept_mode: str, targets: dict) -> dict:
     """mock MTP 执行：候选 = 目标真实延续；按旋钮返回前缀。"""
     sampled: dict[str, list[int]] = {}
     for s in out.scheduled:
@@ -115,6 +115,36 @@ def _run_mtp(
         steps += 1
         assert steps < 20_000
     return outputs, finish, steps
+
+
+def test_no_usable_draft_schedules_single_token() -> None:
+    """n-gram 零命中时 decode 行退化为 1 token，命中恢复后回到 1+K。"""
+    from cascade.config import SchedulerConfig
+
+    cfg = make_config()
+    cfg.scheduler = SchedulerConfig(max_num_seqs=8, max_num_batched_tokens=8192, nextn_draft_tokens=4)
+    bm = BlockManager(128)
+    sched = Scheduler(cfg, bm, PrefixCache(bm, cfg.cache.block_size))
+    req = MockRequest(request_id="r0", prompt=[11, 12, 13], seq_seed=7, target_output_len=8)
+    sched.add_request("r0", req.prompt, SamplingParams(max_tokens=8, seq_seed=7))
+    # prefill
+    out = sched.schedule()
+    assert out.scheduled[0].is_prefill
+    sched.update_from_output({"r0": [42]})
+    # 默认无草案 → 1 token
+    sched._draft_lookup = lambda rid: False
+    out = sched.schedule()
+    assert out.scheduled[0].num_new_tokens == 1
+    sched.update_from_output({"r0": [43]})
+    # 注入“有真实草案” → 1+K
+    sched._draft_lookup = lambda rid: True
+    out = sched.schedule()
+    assert out.scheduled[0].num_new_tokens == 5
+    sched.update_from_output({"r0": [44]})
+    # 全哨兵（False）→ 回到 1
+    sched._draft_lookup = lambda rid: False
+    out = sched.schedule()
+    assert out.scheduled[0].num_new_tokens == 1
 
 
 def test_mtp_outputs_match_non_mtp() -> None:

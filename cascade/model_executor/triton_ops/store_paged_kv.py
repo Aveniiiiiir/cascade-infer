@@ -197,7 +197,8 @@ def store_paged_kv_fp8(
         bs = c.shape[1]
         blocks = block_tables[seq_ids, torch.div(positions, bs, rounding_mode="floor")]
         slots = positions % bs
-        c[blocks, slots] = cq
+        # CPU 的 FP8 高级索引未实现；通过 int8 视图搬运字节。
+        c.view(torch.int8)[blocks, slots] = cq.view(torch.int8)
         rope[blocks, slots] = latent[:, kv_lora:].to(rope.dtype)
         scale[blocks, slots] = qscale
 

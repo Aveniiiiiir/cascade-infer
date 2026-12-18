@@ -27,7 +27,12 @@ def fp8_group_size(kv_lora_rank: int) -> int:
 
 
 def fp8_num_groups(model_cfg: ModelConfig) -> int:
-    return model_cfg.kv_lora_rank // fp8_group_size(model_cfg.kv_lora_rank)
+    groups = model_cfg.kv_lora_rank // fp8_group_size(model_cfg.kv_lora_rank)
+    if groups & (groups - 1):
+        raise ValueError(
+            f"FP8 KV group count must be a power of 2 (kv_lora_rank={model_cfg.kv_lora_rank}, groups={groups})"
+        )
+    return groups
 
 
 def kv_bytes_per_token(model_cfg: ModelConfig, dtype: str = "bf16") -> int:

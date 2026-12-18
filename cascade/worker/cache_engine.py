@@ -10,7 +10,7 @@ layers — a block table row addresses `[layer, block, slot, :]`.
 - ``"bf16"``：单张量 `[L, n+1, bs, kv_lora+rope]`（c‖k_rope），默认路径。
 - ``"fp8"``：三张量——latent c 存 FP8(e4m3)、k_rope 存 bf16、每 token 一个
   fp32 absmax/448 scale（DeepSeek-V3 生产同构）。KV 字节/token/层
-  1152 → 644（≈1.79×），32 GB 卡的可容纳 block 数与并发随之提升。
+  1152 → 656（≈1.76×），32 GB 卡的可容纳 block 数与并发随之提升。
   精度门槛由 e2e teacher-forcing 对拍把关（见 tests/e2e）。
 """
 

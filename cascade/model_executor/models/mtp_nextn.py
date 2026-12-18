@@ -34,6 +34,9 @@ class DraftModel(Protocol):
         last_token: torch.Tensor,  # [n] int64
         start_positions: torch.Tensor,  # [n] int64：last_token 的绝对位置
         k: int,
+        *,
+        context_tokens: list[list[int]] | None = None,  # 稀疏草案（n-gram）用
+        request_ids: list[str] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """→ (draft_tokens [n, k] int64, draft_logprobs [n, k, V] fp32,
         p_top1 [n, k] fp32)。draft 采样用独立随机流（MTP_SEED_OFFSET +

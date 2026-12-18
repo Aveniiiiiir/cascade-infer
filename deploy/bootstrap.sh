@@ -36,7 +36,7 @@ echo "Cascade ready"
 NGINX=/opt/nginx/sbin/nginx
 NGINX_CONF=/etc/cascade-infer/nginx.conf
 "$NGINX" -t -c "$NGINX_CONF"
-if [ -f /run/cascade-nginx.pid ] && kill -0 "$(cat /run/cascade-nginx.pid)" 2>/dev/null; then
+if pgrep -f "[n]ginx.*cascade-infer/nginx.conf" >/dev/null 2>&1; then
   "$NGINX" -s reload -c "$NGINX_CONF"
 else
   "$NGINX" -c "$NGINX_CONF"

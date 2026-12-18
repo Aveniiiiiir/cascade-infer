@@ -15,6 +15,8 @@ class ChatMessage(BaseModel):
 class ChatCompletionRequest(BaseModel):
     model: str = ""
     messages: list[ChatMessage]
+    # 客户端预生成 rid：响应头到达前也能 abort（清空/停止竞态）。
+    request_id: str | None = None
     temperature: float = 0.0
     top_p: float = 1.0
     max_tokens: int | None = 256
